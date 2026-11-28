@@ -243,6 +243,7 @@ enum window_copy_cmd_action {
 	WINDOW_COPY_CMD_MOVE,
 	WINDOW_COPY_CMD_REDRAW,
 	WINDOW_COPY_CMD_CANCEL,
+	WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR,
 };
 
 enum window_copy_cmd_clear {
@@ -291,12 +292,7 @@ struct window_copy_mode_data {
 	int		 backing_written; /* backing display started */
 	struct input_ctx *ictx;
 
-	u_int		 sync_added;	/* snapshot of backing grid counters */
-	u_int		 sync_collected;
-	u_int		 sync_generation;
-	u_int		 sync_resize_generation;
-
-	int		 viewmode;	/* view mode entered */
+	int		 own_pane;
 
 	u_int		 ox;		/* first visible backing column */
 	u_int		 oy;		/* number of lines scrolled up */
@@ -482,17 +478,46 @@ window_copy_clone_screen(struct screen *src, struct screen *hint, u_int *cx,
 	return (dst);
 }
 
-/*
- * Snapshot the source grid's monotonic scroll counters so the next incremental
- * sync can tell how much history was added or collected since this point.
- */
+/* Snapshot on entry or refresh, not exit. */
 static void
-window_copy_sync_snapshot(struct window_copy_mode_data *data, struct grid *src)
+window_copy_sync_snapshot(struct window_mode_entry *wme)
 {
-	data->sync_added = src->scroll_added;
-	data->sync_collected = src->scroll_collected;
-	data->sync_generation = src->scroll_generation;
-	data->sync_resize_generation = src->resize_generation;
+	struct window_copy_mode_data	*data = wme->data;
+	struct window_pane		*wp = wme->wp;
+	struct window_copy_position	*pos = &wp->copy_position;
+	struct grid			*gd = wp->base.grid;
+
+	if (!data->own_pane)
+		return;
+	pos->added = gd->scroll_added;
+	pos->collected = gd->scroll_collected;
+	pos->generation = gd->scroll_generation;
+	pos->resize_generation = gd->resize_generation;
+	pos->output_generation = wp->output_generation;
+	pos->hsize = gd->hsize;
+	pos->rows = gd->hsize + gd->sy;
+	if (gd->sx != screen_size_x(data->backing) ||
+	    gd->sy != screen_size_y(data->backing))
+		pos->rows = pos->hsize = 0;
+}
+
+void
+window_copy_invalidate_viewport(struct window_pane *wp)
+{
+	wp->copy_position.rows = wp->copy_position.hsize;
+}
+
+static int
+window_copy_history_matches(struct window_copy_position *pos, struct grid *gd)
+{
+	uint64_t	added = gd->scroll_added - pos->added;
+	uint64_t	collected = gd->scroll_collected - pos->collected;
+
+	if (added > INT_MAX || collected > INT_MAX || collected > pos->hsize)
+		return (0);
+	return (gd->scroll_generation == pos->generation &&
+	    gd->resize_generation == pos->resize_generation &&
+	    pos->hsize + added - collected == gd->hsize);
 }
 
 /*
@@ -511,6 +536,7 @@ window_copy_sync_backing(struct window_mode_entry *wme)
 	struct window_pane		*wp = wme->swp;
 	struct screen			*src = &wp->base;
 	struct screen			*dst = data->backing;
+	struct window_copy_position	*pos = &wp->copy_position;
 	struct grid			*sg = src->grid;
 	struct grid			*dg = dst->grid;
 	u_int				 sy = sg->sy;
@@ -523,27 +549,15 @@ window_copy_sync_backing(struct window_mode_entry *wme)
 	 * source pane (copy-mode -s) goes through clone_screen, which also
 	 * trims trailing blank lines that this path does not.
 	 */
-	if (data->viewmode || wme->swp != wme->wp)
+	if (!data->own_pane)
 		return (0);
 
-	/* A resize can expose history for editing. */
-	if (sg->sx != dg->sx || sg->sy != dg->sy ||
-	    sg->scroll_generation != data->sync_generation ||
-	    sg->resize_generation != data->sync_resize_generation)
+	if (sg->sx != dg->sx || sg->sy != dg->sy || old_hsize != pos->hsize ||
+	    !window_copy_history_matches(pos, sg))
 		return (0);
 
-	added = sg->scroll_added - data->sync_added;
-	collected = sg->scroll_collected - data->sync_collected;
-
-	/*
-	 * Reject anything that does not balance: counter wrap, a history-limit
-	 * change that collected past the snapshot, or arithmetic that does not
-	 * reproduce the new history size.
-	 */
-	if (added > (u_int)INT_MAX || collected > (u_int)INT_MAX ||
-	    collected > old_hsize || old_hsize + added < collected ||
-	    old_hsize + added - collected != new_hsize)
-		return (0);
+	added = sg->scroll_added - pos->added;
+	collected = sg->scroll_collected - pos->collected;
 
 	/* Clearing the top row can unwrap the last history row. */
 	kept = old_hsize - collected;
@@ -644,6 +658,32 @@ window_copy_common_init(struct window_mode_entry *wme)
 	return (data);
 }
 
+static void
+window_copy_restore_position(struct window_mode_entry *wme)
+{
+	struct window_pane		*wp = wme->wp;
+	struct window_copy_mode_data	*data = wme->data;
+	struct window_copy_position	*pos = &wp->copy_position;
+	struct grid			*gd = wp->base.grid;
+	uint64_t			 collected;
+	u_int				 y, top;
+
+	collected = gd->scroll_collected - pos->collected;
+	if (pos->y >= pos->rows || collected > pos->y ||
+	    !window_copy_history_matches(pos, gd))
+		return;
+	if (pos->y >= pos->hsize &&
+	    pos->output_generation != wp->output_generation)
+		return;
+	y = pos->y - collected;
+	top = y > pos->cy ? y - pos->cy : 0;
+	data->oy = gd->hsize - top;
+	data->cy = y - top;
+	data->cx = pos->x;
+	data->lastcx = pos->lastcx;
+	data->lastsx = pos->lastsx;
+}
+
 static struct screen *
 window_copy_init(struct window_mode_entry *wme,
     __unused struct cmdq_item *item, __unused struct cmd_find_state *fs,
@@ -656,9 +696,9 @@ window_copy_init(struct window_mode_entry *wme,
 	u_int				 i, cx, cy;
 
 	data = window_copy_common_init(wme);
+	data->own_pane = (wme->wp == wp);
 	data->backing = window_copy_clone_screen(base, &data->screen, &cx, &cy,
-	    wme->swp != wme->wp);
-	window_copy_sync_snapshot(data, base->grid);
+	    !data->own_pane);
 
 	data->cx = cx;
 	if (cy < screen_hsize(data->backing)) {
@@ -668,6 +708,10 @@ window_copy_init(struct window_mode_entry *wme,
 		data->cy = cy - screen_hsize(data->backing);
 		data->oy = 0;
 	}
+
+	if (data->own_pane && args_has(args, 'r'))
+		window_copy_restore_position(wme);
+	window_copy_sync_snapshot(wme);
 
 	data->scroll_exit = args_has(args, 'e');
 	data->hide_position = args_has(args, 'H');
@@ -710,7 +754,6 @@ window_copy_view_init(struct window_mode_entry *wme,
 	u_int				 sx = screen_size_x(base);
 
 	data = window_copy_common_init(wme);
-	data->viewmode = 1;
 	data->line_numbers = 0;
 
 	data->backing = xmalloc(sizeof *data->backing);
@@ -727,6 +770,17 @@ static void
 window_copy_free(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
+	struct window_copy_position	*pos = &wme->wp->copy_position;
+	struct grid			*gd = data->backing->grid;
+
+	if (data->own_pane && data->oy <= gd->hsize && data->cy < gd->sy) {
+		pos->x = data->cx;
+		pos->y = gd->hsize - data->oy + data->cy;
+		pos->cy = data->cy;
+		pos->lastcx = data->lastcx;
+		pos->lastsx = data->lastsx;
+	} else if (data->own_pane)
+		pos->rows = pos->hsize = 0;
 
 	evtimer_del(&data->dragtimer);
 	evtimer_del(&data->refresh_timer);
@@ -1379,7 +1433,7 @@ window_copy_cmd_append_selection_and_cancel(struct window_copy_cmd_state *cs)
 	if (s != NULL)
 		window_copy_append_selection(wme);
 	window_copy_clear_selection(wme);
-	return (WINDOW_COPY_CMD_CANCEL);
+	return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 }
 
 static enum window_copy_cmd_action
@@ -1498,7 +1552,7 @@ window_copy_do_copy_end_of_line(struct window_copy_cmd_state *cs, int pipe,
 		if (cancel) {
 			free(prefix);
 			free(command);
-			return (WINDOW_COPY_CMD_CANCEL);
+			return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 		}
 	}
 	window_copy_clear_selection(wme);
@@ -1586,7 +1640,7 @@ window_copy_do_copy_line(struct window_copy_cmd_state *cs, int pipe, int cancel)
 		if (cancel) {
 			free(prefix);
 			free(command);
-			return (WINDOW_COPY_CMD_CANCEL);
+			return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 		}
 	}
 	window_copy_clear_selection(wme);
@@ -1664,7 +1718,7 @@ window_copy_cmd_copy_selection_and_cancel(struct window_copy_cmd_state *cs)
 
 	window_copy_cmd_copy_selection_no_clear(cs);
 	window_copy_clear_selection(wme);
-	return (WINDOW_COPY_CMD_CANCEL);
+	return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 }
 
 static enum window_copy_cmd_action
@@ -2878,7 +2932,7 @@ window_copy_cmd_copy_pipe_and_cancel(struct window_copy_cmd_state *cs)
 
 	window_copy_cmd_copy_pipe_no_clear(cs);
 	window_copy_clear_selection(wme);
-	return (WINDOW_COPY_CMD_CANCEL);
+	return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 }
 
 static enum window_copy_cmd_action
@@ -2917,7 +2971,7 @@ window_copy_cmd_pipe_and_cancel(struct window_copy_cmd_state *cs)
 
 	window_copy_cmd_pipe_no_clear(cs);
 	window_copy_clear_selection(wme);
-	return (WINDOW_COPY_CMD_CANCEL);
+	return (WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR);
 }
 
 static enum window_copy_cmd_action
@@ -3388,7 +3442,7 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 		data->oy = screen_hsize(data->backing);
 	}
 
-	window_copy_sync_snapshot(data, wp->base.grid);
+	window_copy_sync_snapshot(wme);
 	window_copy_size_changed(wme);
 }
 
@@ -3414,9 +3468,7 @@ window_copy_refresh_allowed(struct window_mode_entry *wme)
 	 * Do not refresh a view of another pane (copy-mode -s): the source may
 	 * disappear and changes are not tracked on this pane.
 	 */
-	if (data->viewmode || wme->swp != wme->wp)
-		return (0);
-	return (1);
+	return (data->own_pane);
 }
 
 static void
@@ -4313,6 +4365,7 @@ window_copy_command(struct window_mode_entry *wme, struct client *c,
 	enum window_copy_cmd_clear	 clear = WINDOW_COPY_CMD_CLEAR_NEVER;
 	const char			*command;
 	u_int				 i, count = args_count(args);
+	u_int				 cx, cy, oy, lastcx, lastsx;
 	int				 keys, flags;
 	char				*error = NULL;
 
@@ -4322,6 +4375,13 @@ window_copy_command(struct window_mode_entry *wme, struct client *c,
 
 	if (m != NULL && m->valid && !MOUSE_WHEEL(m->b))
 		window_copy_move_mouse(m);
+
+	/* Copying or clearing a selection can move the cursor. */
+	cx = data->cx;
+	cy = data->cy;
+	oy = data->oy;
+	lastcx = data->lastcx;
+	lastsx = data->lastsx;
 
 	cs.wme = wme;
 	cs.args = args;
@@ -4377,6 +4437,14 @@ window_copy_command(struct window_mode_entry *wme, struct client *c,
 	}
 	wme->prefix = 1;
 
+	if (action == WINDOW_COPY_CMD_CANCEL_RESTORE_CURSOR) {
+		data->cx = cx;
+		data->cy = cy;
+		data->oy = oy;
+		data->lastcx = lastcx;
+		data->lastsx = lastsx;
+		action = WINDOW_COPY_CMD_CANCEL;
+	}
 	if (action == WINDOW_COPY_CMD_CANCEL)
 		window_pane_reset_mode(wp);
 	else if (action == WINDOW_COPY_CMD_REDRAW)

@@ -908,6 +908,7 @@ input_reset(struct input_ctx *ictx, int clear)
 	input_reset_cell(ictx);
 
 	if (clear && wp != NULL) {
+		window_copy_invalidate_viewport(wp);
 		if (TAILQ_EMPTY(&wp->modes))
 			screen_write_start_pane(sctx, wp, &wp->base);
 		else

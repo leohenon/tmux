@@ -2727,7 +2727,7 @@ The synopsis for the
 command is:
 .Bl -tag -width Ds
 .It Xo Ic copy\-mode
-.Op Fl dekHMqSu
+.Op Fl dekHMqrSu
 .Op Fl s Ar src\-pane
 .Op Fl t Ar target\-pane
 .Xc
@@ -2741,6 +2741,8 @@ one page down.
 hides the position indicator in the top right.
 .Fl q
 cancels copy mode and any other modes.
+.Fl r
+starts at the pane's previous copy mode cursor position if available.
 .Pp
 .Fl M
 begins a mouse drag (only valid if bound to a mouse key binding, see

@@ -1011,8 +1011,8 @@ struct grid {
 	u_int			 hsize;
 	u_int			 hlimit;
 
-	u_int			 scroll_added;
-	u_int			 scroll_collected;
+	uint64_t		 scroll_added;
+	uint64_t		 scroll_collected;
 	u_int			 scroll_generation;
 	u_int			 resize_generation;
 
@@ -1385,6 +1385,14 @@ struct visible_ranges {
 	u_int			 size;    /* allocated capacity of ranges */
 };
 
+struct window_copy_position {
+	u_int		 x, y, cy, lastcx, lastsx;
+	u_int		 hsize, rows;	/* history size, resumable prefix */
+	u_int		 generation, resize_generation;
+	uint64_t	 added, collected;
+	uint64_t	 output_generation;
+};
+
 /* Child window structure. */
 struct window_pane {
 	u_int		 id;
@@ -1494,6 +1502,7 @@ struct window_pane {
 	u_int		 status_generation;
 
 	TAILQ_HEAD(, window_mode_entry) modes;
+	struct window_copy_position copy_position;
 
 	char		*searchstr;
 	int		 searchregex;
@@ -4197,6 +4206,7 @@ void printflike(3, 4) window_copy_add(struct window_pane *, int, const char *,
 		     ...);
 void printflike(3, 0) window_copy_vadd(struct window_pane *, int, const char *,
 		     va_list);
+void		 window_copy_invalidate_viewport(struct window_pane *);
 void		 window_copy_scroll(struct window_pane *, int, u_int, u_int, int);
 void		 window_copy_pageup(struct window_pane *, int);
 void		 window_copy_pagedown(struct window_pane *, int, int);

@@ -1970,8 +1970,12 @@ format_cb_cursor_blinking(struct format_tree *ft)
 static void *
 format_cb_history_added(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.grid->scroll_added));
+	u_int	value;
+
+	if (ft->wp != NULL) {
+		value = (u_int)ft->wp->base.grid->scroll_added;
+		return (format_printf("%u", value));
+	}
 	return (NULL);
 }
 
@@ -1979,10 +1983,12 @@ format_cb_history_added(struct format_tree *ft)
 static void *
 format_cb_history_collected(struct format_tree *ft)
 {
-	struct window_pane	*wp = ft->wp;
+	u_int	value;
 
-	if (wp != NULL)
-		return (format_printf("%u", wp->base.grid->scroll_collected));
+	if (ft->wp != NULL) {
+		value = (u_int)ft->wp->base.grid->scroll_collected;
+		return (format_printf("%u", value));
+	}
 	return (NULL);
 }
 
