@@ -1011,6 +1011,7 @@ struct grid_line {
 	struct osc133_data	 osc133_data;
 	u_short			 flags;
 	u_short			 cellalloc;
+	u_short			 copy_row;	/* row in copy mode snapshot */
 
 #ifdef ENABLE_IMAGES
 	struct image_line	*images;
@@ -1403,6 +1404,18 @@ struct visible_ranges {
 	u_int			 size;    /* allocated capacity of ranges */
 };
 
+/* Last copy mode cursor position. */
+struct window_copy_position {
+	int			 valid;
+	int			 extended;
+	u_int			 cx, cy;
+	u_int			 lastcx, lastsx;
+	u_int			 y, first;
+	u_int			 length;
+	u_int			 added, collected;
+	u_int			 generation, resize_generation;
+};
+
 /* Child window structure. */
 struct window_pane {
 	u_int		 id;
@@ -1517,6 +1530,7 @@ struct window_pane {
 	u_int		 status_generation;
 
 	TAILQ_HEAD(, window_mode_entry) modes;
+	struct window_copy_position copy_position;
 
 	char		*searchstr;
 	int		 searchregex;
